@@ -1,0 +1,168 @@
+name: publish-nupkg
+
+# Runs when cpoly creates/updates a Release with a .nupkg asset attached.
+# The release upload event carries the asset name we care about.
+on:
+  release:
+    types: [created, edited, released]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to process (e.g. pkg.cpoly.sample.1.0.0)'
+        required: true
+
+permissions:
+  contents: write   # required to annotate the release with the integrity report
+  id-token: write
+
+concurrency:
+  group: publish-${{ github.event.release.tag_name || github.event.inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  scan-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ github.event.release.tag_name || github.event.inputs.release_tag }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $TAG"
+
+      - name: Download .nupkg assets from release
+        id: download
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p drop
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.nupkg' --dir drop
+          ls -la drop
+          COUNT=$(find drop -name '*.nupkg' | wc -l)
+          if [ "$COUNT" -eq 0 ]; then
+            echo "::error::No .nupkg assets attached to release $TAG"
+            exit 1
+          fi
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Integrity + malware scan
+        id: scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPORT=drop/INTEGRITY.md
+          {
+            echo "# Integrity report — ${{ steps.meta.outputs.tag }}"
+            echo
+            echo "Generated: $(date -u +%FT%TZ)"
+            echo
+            echo "## Assets"
+            echo
+          } > "$REPORT"
+
+          FAIL=0
+          for f in drop/*.nupkg; do
+            name=$(basename "$f")
+            size=$(stat -c%s "$f")
+            sha=$(sha256sum "$f" | awk '{print $1}')
+            echo "- **$name** — ${size} bytes — \`sha256:${sha}\`" >> "$REPORT"
+
+            # A .nupkg is a ZIP — list contents and sanity-check structure.
+            echo >> "$REPORT"
+            echo "<details><summary>contents</summary>" >> "$REPORT"
+            echo >> "$REPORT"
+            echo '```' >> "$REPORT"
+            unzip -l "$f" >> "$REPORT"
+            echo '```' >> "$REPORT"
+            echo "</details>" >> "$REPORT"
+
+            # Required for Cepha: a tools/*.cep entry.
+            if ! unzip -l "$f" | grep -qE 'tools/.+\.cep'; then
+              echo "::error ::$name has no 'tools/*.cep' entry (not a Cepha package)"
+              FAIL=1
+            fi
+
+            # Scan manifest inside the embedded .cep for obvious red flags.
+            TMP=$(mktemp -d)
+            unzip -j "$f" 'tools/*.cep' -d "$TMP" >/dev/null 2>&1 || true
+            for cep in "$TMP"/*.cep; do
+              [ -f "$cep" ] || continue
+              echo "  - inspecting $(basename "$cep")" >> "$REPORT"
+              unzip -p "$cep" cepha.manifest.json > "$TMP/manifest.json" 2>/dev/null || true
+              if [ -s "$TMP/manifest.json" ]; then
+                echo '```json' >> "$REPORT"
+                cat "$TMP/manifest.json" >> "$REPORT"
+                echo >> "$REPORT"
+                echo '```' >> "$REPORT"
+                # Heuristic: reject dangerous hook patterns.
+                if grep -qE '(rm -rf /|curl[[:space:]]+.*\|[[:space:]]*sh|wget[[:space:]]+.*\|[[:space:]]*sh|powershell[[:space:]]+-enc)' "$TMP/manifest.json"; then
+                  echo "::error ::$(basename "$cep"): manifest contains suspicious shell invocation"
+                  FAIL=1
+                fi
+              fi
+            done
+            rm -rf "$TMP"
+          done
+
+          if [ "$FAIL" != "0" ]; then
+            echo "## ❌ Scan failed" >> "$REPORT"
+            exit 1
+          fi
+          echo "## ✅ Scan passed" >> "$REPORT"
+
+      - name: Attach integrity report to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          gh release upload "$TAG" drop/INTEGRITY.md --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Push to nuget.org
+        if: ${{ success() }}
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${NUGET_API_KEY:-}" ]; then
+            echo "::error::NUGET_API_KEY secret is not set on this repo"
+            exit 1
+          fi
+          for f in drop/*.nupkg; do
+            echo "→ pushing $(basename "$f")"
+            dotnet nuget push "$f" \
+              --source https://api.nuget.org/v3/index.json \
+              --api-key "$NUGET_API_KEY" \
+              --skip-duplicate
+          done
+
+      - name: Post-push comment on release
+        if: ${{ success() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --notes "$(cat <<EOF
+          ✅ Published to nuget.org.
+
+          - Assets scanned: ${{ steps.download.outputs.count }}
+          - Integrity report: [INTEGRITY.md](./INTEGRITY.md)
+
+          Install:
+          \`\`\`
+          cpoly -c "pkg install <id>"
+          \`\`\`
+          EOF
+          )"
